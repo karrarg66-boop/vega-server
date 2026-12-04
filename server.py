@@ -95,6 +95,7 @@ def setup():
         ''')
 
         conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS phone TEXT")
+        conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS tower INTEGER NOT NULL DEFAULT 0 CHECK (tower IN (0,1,2))")
 
         conn.execute('''
             CREATE TABLE IF NOT EXISTS recovery_requests (
@@ -162,6 +163,7 @@ class Login(BaseModel):
 
 
 class NewUser(BaseModel):
+    tower: int = Field(default=0, ge=0, le=2)
     phone: str = Field(min_length=7, max_length=25, pattern=r'^[+0-9 ()-]+$')
     full_name: str = Field(min_length=1, max_length=120)
     username: str = Field(min_length=3, max_length=64, pattern=r'^[a-zA-Z0-9_.-]+$')
@@ -179,6 +181,7 @@ class NewDevice(BaseModel):
 
 
 class Assign(BaseModel):
+    tower: int | None = Field(default=None, ge=0, le=2)
     device_ids: list[int]
 
 
@@ -253,7 +256,7 @@ def current(authorization: str = Header(default='')):
 
     with db() as conn:
         user = conn.execute(
-            'SELECT id,username,full_name,role,enabled,must_change_password,password_hash FROM users WHERE id=%s',
+            'SELECT id,username,full_name,role,enabled,must_change_password,password_hash,tower FROM users WHERE id=%s',
             (uid,)
         ).fetchone()
 
@@ -282,7 +285,7 @@ def me(user=Depends(current)):
 def list_users(user=Depends(admin)):
     with db() as conn:
         rows = conn.execute(
-            "SELECT id,full_name,username,enabled,phone FROM users WHERE role='viewer' ORDER BY id DESC"
+            "SELECT id,full_name,username,enabled,phone,tower FROM users WHERE role='viewer' ORDER BY id DESC"
         ).fetchall()
 
         for row in rows:
@@ -315,12 +318,12 @@ def add_user(body: NewUser, user=Depends(admin)):
 
         try:
             row = conn.execute(
-                "INSERT INTO users(full_name,username,password_hash,role,phone) VALUES(%s,%s,%s,'viewer',%s) RETURNING id",
+                "INSERT INTO users(full_name,username,password_hash,role,phone,tower) VALUES(%s,%s,%s,'viewer',%s,%s) RETURNING id",
                 (
                     body.full_name,
                     body.username,
                     hash_password(body.password),
-                    body.phone
+                    body.phone, body.tower
                 )
             ).fetchone()
         except psycopg.errors.UniqueViolation:
@@ -382,6 +385,8 @@ def assign(uid: int, body: Assign, user=Depends(admin)):
 
         validate_devices(conn, body.device_ids)
 
+        if body.tower is not None:
+            conn.execute("UPDATE users SET tower=%s WHERE id=%s", (body.tower, uid))
         conn.execute(
             'DELETE FROM assignments WHERE user_id=%s',
             (uid,)
@@ -429,7 +434,7 @@ def my_devices(user=Depends(current)):
             ).fetchall()
 
         return conn.execute('''
-            SELECT d.id,d.name,d.model,d.enabled,d.router_user
+            SELECT d.id,d.name,d.model,d.enabled
             FROM devices d
             JOIN assignments a ON a.device_id=d.id
             WHERE a.user_id=%s AND d.enabled=TRUE
@@ -718,7 +723,44 @@ def receive_metrics(
             Jsonb(body.interfaces) if body.interfaces is not None else None
         ))
 
+        for tower in (1,2):
+            scoped = scoped_metrics({'pppoe':body.pppoe,'interfaces':body.interfaces},tower)
+            port = next((p for p in scoped['interfaces'] if port_number(p)==(1 if tower==1 else 10)),{})
+            def rate(key):
+                try: return float(port.get(key,port.get(key.replace('-','_'))))
+                except (TypeError,ValueError): return None
+            conn.execute("""INSERT INTO viga_tower_history(device_id,stamp,cpu,ram,temp,subscribers,rx,tx,tower)
+                SELECT %s,date_trunc('minute',updated_at),%s,%s,%s,%s,%s,%s,%s FROM device_metrics WHERE device_id=%s
+                ON CONFLICT DO NOTHING""",(body.device_id,body.cpu,100*(1-body.free_memory/body.total_memory),body.cpu_temperature,len(scoped['pppoe']) if body.pppoe is not None else None,rate('tx-bits-per-second'),rate('rx-bits-per-second'),tower,body.device_id))
+
     return {"ok": True}
+
+
+def tower_scope(user):
+    return 0 if user['role'] == 'admin' else user.get('tower', 0)
+
+
+def port_number(p):
+    import re
+    name = str(p.get('name') or p.get('interface') or '')
+    m = re.match(r'^(?:ether([0-9]+)$|([0-9]{2})[-_ ])', name, re.I)
+    return int(m.group(1) or m.group(2)) if m else None
+
+
+def scoped_metrics(row, tower):
+    if not tower:
+        return row
+    allowed = {1,2,3,4,5,6} if tower == 1 else {2,7,8,9,10,11}
+    network = ipaddress.ip_network('10.10.0.0/22' if tower == 1 else '10.10.4.0/22')
+    def belongs(p):
+        try:
+            return ipaddress.ip_address(p.get('address','')) in network
+        except (ValueError, TypeError):
+            return False
+    row = dict(row)
+    row['pppoe'] = [p for p in (row.get('pppoe') or []) if isinstance(p,dict) and belongs(p)]
+    row['interfaces'] = [p for p in (row.get('interfaces') or []) if isinstance(p,dict) and port_number(p) in allowed]
+    return row
 
 
 @app.get("/api/devices/{device_id}/metrics")
@@ -759,7 +801,7 @@ def get_device_metrics(device_id: int, user=Depends(current)):
         if not row:
             raise HTTPException(404, "No monitoring data yet")
 
-        return row
+        return scoped_metrics(row, tower_scope(user))
 
 
 @app.delete("/api/admin/devices/{device_id}")
@@ -839,6 +881,7 @@ def support_delete(rid:int,user=Depends(admin)):
 def setup_history():
     with db() as c:
         c.execute('''CREATE TABLE IF NOT EXISTS viga_history(device_id BIGINT REFERENCES devices(id) ON DELETE CASCADE, stamp TIMESTAMPTZ NOT NULL, cpu DOUBLE PRECISION, ram DOUBLE PRECISION, temp DOUBLE PRECISION, subscribers INTEGER, rx DOUBLE PRECISION, tx DOUBLE PRECISION, PRIMARY KEY(device_id,stamp))''')
+        c.execute('''CREATE TABLE IF NOT EXISTS viga_tower_history (LIKE viga_history INCLUDING DEFAULTS, tower INTEGER NOT NULL, PRIMARY KEY(device_id,stamp,tower), FOREIGN KEY(device_id) REFERENCES devices(id) ON DELETE CASCADE)''')
         c.execute('''CREATE TABLE IF NOT EXISTS viga_alert_hidden(user_id BIGINT REFERENCES users(id) ON DELETE CASCADE, alert_key TEXT, PRIMARY KEY(user_id,alert_key))''')
         c.execute('''CREATE OR REPLACE FUNCTION viga_capture() RETURNS trigger LANGUAGE plpgsql AS $$ DECLARE p jsonb; r double precision; t double precision; BEGIN
         FOR p IN SELECT value FROM jsonb_array_elements(CASE WHEN jsonb_typeof(NEW.interfaces)='array' THEN NEW.interfaces ELSE '[]'::jsonb END) LOOP
@@ -895,6 +938,9 @@ def history(device_id:int, days:int=1,user=Depends(current)):
     if days not in (1,7,30): raise HTTPException(422,'Invalid period')
     if device_id not in [d['id'] for d in my_devices(user)]: raise HTTPException(403,'Access denied')
     with db() as c:
+        tower=tower_scope(user)
+        if tower:
+            return c.execute("SELECT device_id,stamp,cpu,ram,temp,subscribers,rx,tx FROM viga_tower_history WHERE device_id=%s AND tower=%s AND stamp>=NOW()-(%s * interval '1 day') ORDER BY stamp",(device_id,tower,days)).fetchall()
         rows=c.execute('''SELECT * FROM viga_history WHERE device_id=%s AND stamp>=NOW()-(%s * interval '1 day') ORDER BY stamp''',(device_id,days)).fetchall()
     return rows
 
@@ -1174,6 +1220,7 @@ def viga_retention_loop():
             with db() as c:
                 if c.execute('SELECT pg_try_advisory_xact_lock(73910421) AS acquired').fetchone()['acquired']:
                     c.execute("DELETE FROM viga_events WHERE stamp < NOW()-interval '30 days'")
+                    c.execute("DELETE FROM viga_tower_history WHERE stamp < NOW()-interval '30 days'")
                     c.execute("DELETE FROM viga_history WHERE stamp < NOW()-interval '30 days'")
         except Exception:
             logging.getLogger('uvicorn.error').exception('VIGA retention cleanup failed')
